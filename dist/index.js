@@ -110,7 +110,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.2"
+      "X-SDK-Version": "0.3.3"
     };
   }
   getProxyUrl() {
@@ -156,6 +156,134 @@ var STORE = {
   active_jobs: "active_jobs",
   sdk_metadata: "sdk_metadata"
 };
+function formatIdbError(err) {
+  if (err instanceof Error) {
+    return err.name && err.name !== "Error" ? `${err.name}: ${err.message}` : err.message;
+  }
+  return String(err ?? "unknown error");
+}
+function toBlobPart(bytes) {
+  if (bytes instanceof ArrayBuffer || Object.prototype.toString.call(bytes) === "[object ArrayBuffer]") {
+    return bytes;
+  }
+  if (ArrayBuffer.isView(bytes)) {
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy.buffer;
+  }
+  return null;
+}
+function isSerializedBlob(value) {
+  if (!value || typeof value !== "object") return false;
+  const v = value;
+  return v.__serializedBlob === true && toBlobPart(v.bytes) !== null;
+}
+async function blobToArrayBuffer(blob) {
+  if (typeof blob.arrayBuffer === "function") {
+    return blob.arrayBuffer();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("FileReader did not return an ArrayBuffer"));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+async function serializeBlob(blob, dedupe) {
+  if (isSerializedBlob(blob)) return blob;
+  if (dedupe) {
+    const existing = dedupe.get(blob);
+    if (existing) return existing;
+  }
+  const promise = (async () => {
+    const bytes = await blobToArrayBuffer(blob);
+    const serialized = {
+      __serializedBlob: true,
+      bytes,
+      type: blob.type || "image/jpeg"
+    };
+    const maybeFile = blob;
+    if (typeof maybeFile.name === "string" && maybeFile.name.length > 0) {
+      serialized.name = maybeFile.name;
+    }
+    if (typeof maybeFile.lastModified === "number") {
+      serialized.lastModified = maybeFile.lastModified;
+    }
+    return serialized;
+  })();
+  dedupe?.set(blob, promise);
+  return promise;
+}
+function deserializeBlob(value, fallbackName) {
+  if (isSerializedBlob(value)) {
+    const part = toBlobPart(value.bytes);
+    if (!part) return null;
+    const type = value.type || "image/jpeg";
+    const name = value.name || fallbackName;
+    if (name && typeof File !== "undefined") {
+      try {
+        return new File([part], name, {
+          type,
+          lastModified: typeof value.lastModified === "number" ? value.lastModified : Date.now()
+        });
+      } catch {
+      }
+    }
+    return new Blob([part], { type });
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    return value;
+  }
+  return null;
+}
+async function serializeAssets(assets, dedupe) {
+  return Promise.all(
+    assets.map(async (asset) => ({
+      ...asset,
+      blob: await serializeBlob(asset.blob, dedupe)
+    }))
+  );
+}
+function deserializeAssets(rawAssets) {
+  const out = [];
+  for (const raw of rawAssets) {
+    if (!raw) continue;
+    const blob = deserializeBlob(raw.blob);
+    if (!blob || blob.size === 0) continue;
+    out.push({ ...raw, blob });
+  }
+  return out;
+}
+async function serializeScanIndex(scanIndex, dedupe) {
+  return Promise.all(
+    scanIndex.map(async (entry) => ({
+      ...entry,
+      blob: await serializeBlob(entry.blob, dedupe)
+    }))
+  );
+}
+function deserializeScanIndex(rawEntries) {
+  if (!rawEntries) return void 0;
+  const out = [];
+  for (const raw of rawEntries) {
+    if (!raw) continue;
+    const restored = deserializeBlob(raw.blob, raw.fileName || "photo.jpg");
+    if (!restored || restored.size === 0) continue;
+    const file = typeof File !== "undefined" && restored instanceof File ? restored : Object.assign(restored, {
+      name: raw.fileName || "photo.jpg",
+      lastModified: Date.now()
+    });
+    out.push({ ...raw, blob: file });
+  }
+  return out;
+}
 var CacheService = class {
   constructor() {
     this.db = null;
@@ -182,8 +310,22 @@ var CacheService = class {
         }
       };
       req.onsuccess = (e) => {
-        this.db = e.target.result;
-        resolve(this.db);
+        const db = e.target.result;
+        db.onclose = () => {
+          if (this.db === db) {
+            this.db = null;
+            this.dbPromise = null;
+          }
+        };
+        db.onversionchange = () => {
+          db.close();
+          if (this.db === db) {
+            this.db = null;
+            this.dbPromise = null;
+          }
+        };
+        this.db = db;
+        resolve(db);
       };
       req.onerror = () => reject(req.error);
     });
@@ -201,10 +343,14 @@ var CacheService = class {
     const db = await this.open();
     if (!db) return null;
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, "readonly");
-      const req = tx.objectStore(store).get(key);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(cacheError(`IDB get failed: ${req.error?.message}`));
+      try {
+        const tx = db.transaction(store, "readonly");
+        const req = tx.objectStore(store).get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => reject(cacheError(`IDB get failed: ${formatIdbError(req.error)}`));
+      } catch (e) {
+        reject(cacheError(`IDB get failed: ${formatIdbError(e)}`));
+      }
     });
   }
   async idbPut(store, record) {
@@ -215,10 +361,26 @@ var CacheService = class {
     const db = await this.open();
     if (!db) return;
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, "readwrite");
-      const req = tx.objectStore(store).put(record);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(cacheError(`IDB put failed: ${req.error?.message}`));
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(cacheError(`IDB put failed: ${formatIdbError(err)}`));
+      };
+      try {
+        const tx = db.transaction(store, "readwrite");
+        const req = tx.objectStore(store).put(record);
+        req.onerror = () => fail(req.error);
+        tx.onerror = () => fail(tx.error ?? req.error);
+        tx.onabort = () => fail(tx.error ?? req.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
     });
   }
   async idbDelete(store, key) {
@@ -229,10 +391,26 @@ var CacheService = class {
     const db = await this.open();
     if (!db) return;
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, "readwrite");
-      const req = tx.objectStore(store).delete(key);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(cacheError(`IDB delete failed: ${req.error?.message}`));
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(cacheError(`IDB delete failed: ${formatIdbError(err)}`));
+      };
+      try {
+        const tx = db.transaction(store, "readwrite");
+        const req = tx.objectStore(store).delete(key);
+        req.onerror = () => fail(req.error);
+        tx.onerror = () => fail(tx.error ?? req.error);
+        tx.onabort = () => fail(tx.error ?? req.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
     });
   }
   async idbClearStore(store) {
@@ -245,10 +423,26 @@ var CacheService = class {
     const db = await this.open();
     if (!db) return;
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, "readwrite");
-      const req = tx.objectStore(store).clear();
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(cacheError(`IDB clear failed: ${req.error?.message}`));
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(cacheError(`IDB clear failed: ${formatIdbError(err)}`));
+      };
+      try {
+        const tx = db.transaction(store, "readwrite");
+        const req = tx.objectStore(store).clear();
+        req.onerror = () => fail(req.error);
+        tx.onerror = () => fail(tx.error ?? req.error);
+        tx.onabort = () => fail(tx.error ?? req.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
     });
   }
   // ── Selected images ─────────────────────────────────────────────────────────
@@ -265,12 +459,13 @@ var CacheService = class {
       await this.idbDelete(STORE.selected_images, record.key);
       return null;
     }
-    return record.assets;
+    return deserializeAssets(record.assets);
   }
   async setSelectedImages(orgId, profileId, assets, ttlMs) {
+    const serializedAssets = await serializeAssets(assets);
     await this.idbPut(STORE.selected_images, {
       key: this.selectedKey(orgId, profileId),
-      assets,
+      assets: serializedAssets,
       cachedAt: Date.now(),
       ttlMs
     });
@@ -312,20 +507,48 @@ var CacheService = class {
     await this.idbDelete(STORE.active_jobs, key);
   }
   // ── Profile cache ───────────────────────────────────────────────────────────
-  // Persists selected assets (blobs stored natively in IndexedDB — no base64
-  // conversion needed) + GCS URLs so returning users skip the AI pipeline.
+  // Persists selected assets (as ArrayBuffer bytes for Safari/iOS WebKit IDB
+  // compatibility) + GCS URLs so returning users skip the AI pipeline.
   profileKey(orgId) {
     return `${orgId}:profile`;
   }
   async saveProfile(orgId, assets, profileUrls, ttlMs, scanIndex) {
-    await this.idbPut(STORE.selected_images, {
+    const dedupe = /* @__PURE__ */ new Map();
+    const serializedAssets = await serializeAssets(assets, dedupe);
+    let serializedScanIndex;
+    if (scanIndex && scanIndex.length > 0) {
+      try {
+        serializedScanIndex = await serializeScanIndex(scanIndex, dedupe);
+      } catch (err) {
+        console.warn(
+          "[personalize-sdk] Failed to serialize scanIndex blobs; saving selected assets without scanIndex:",
+          err
+        );
+      }
+    }
+    const baseRecord = {
       key: this.profileKey(orgId),
-      assets,
+      assets: serializedAssets,
       profileUrls,
-      scanIndex,
       cachedAt: Date.now(),
       ttlMs
-    });
+    };
+    if (serializedScanIndex) {
+      try {
+        await this.idbPut(STORE.selected_images, {
+          ...baseRecord,
+          scanIndex: serializedScanIndex
+        });
+        return { scanIndexSaved: true };
+      } catch (err) {
+        console.warn(
+          "[personalize-sdk] Full profile save (with scanIndex) failed; retrying without scanIndex:",
+          err
+        );
+      }
+    }
+    await this.idbPut(STORE.selected_images, baseRecord);
+    return { scanIndexSaved: false };
   }
   async loadProfile(orgId) {
     const record = await this.idbGet(
@@ -337,25 +560,68 @@ var CacheService = class {
       await this.idbDelete(STORE.selected_images, record.key);
       return null;
     }
+    const assets = deserializeAssets(record.assets ?? []);
+    if (assets.length === 0) return null;
     return {
-      assets: record.assets,
+      assets,
       profileUrls: record.profileUrls ?? {},
-      scanIndex: record.scanIndex
+      scanIndex: deserializeScanIndex(record.scanIndex)
     };
   }
   /**
-   * Patch GCS URLs into an existing profile record without rewriting the blobs.
-   * Called incrementally as background uploads complete.
+   * Atomically patch GCS URLs into an existing profile record in a single
+   * readwrite transaction so concurrent background uploads don't clobber each
+   * other and stored ArrayBuffer bytes remain untouched.
    */
   async updateProfileUrls(orgId, profileUrls) {
-    const record = await this.idbGet(
-      STORE.selected_images,
-      this.profileKey(orgId)
-    );
-    if (!record) return;
-    await this.idbPut(STORE.selected_images, {
-      ...record,
-      profileUrls: { ...record.profileUrls, ...profileUrls }
+    const key = this.profileKey(orgId);
+    if (this.useMemoryOnly) {
+      const memKey = `${STORE.selected_images}:${key}`;
+      const record = this.memoryFallback.get(memKey);
+      if (!record) return;
+      this.memoryFallback.set(memKey, {
+        ...record,
+        profileUrls: { ...record.profileUrls, ...profileUrls }
+      });
+      return;
+    }
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(cacheError(`IDB updateProfileUrls failed: ${formatIdbError(err)}`));
+      };
+      try {
+        const tx = db.transaction(STORE.selected_images, "readwrite");
+        const objectStore = tx.objectStore(STORE.selected_images);
+        const getReq = objectStore.get(key);
+        getReq.onerror = () => fail(getReq.error);
+        getReq.onsuccess = () => {
+          const record = getReq.result;
+          if (!record) return;
+          try {
+            const putReq = objectStore.put({
+              ...record,
+              profileUrls: { ...record.profileUrls, ...profileUrls }
+            });
+            putReq.onerror = () => fail(putReq.error);
+          } catch (putErr) {
+            fail(putErr);
+          }
+        };
+        tx.onerror = () => fail(tx.error ?? getReq.error);
+        tx.onabort = () => fail(tx.error ?? getReq.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
     });
   }
   async clearProfile(orgId) {
@@ -2468,7 +2734,6 @@ var PersonalizeSDK = class _PersonalizeSDK {
     taggedAssets = await this.refineRoomsWithLLM(taggedAssets, topRoomCandidates);
     this.selectedAssets = taggedAssets;
     this.scanIndex = scanIndex;
-    void this.uploadProfilesInBackground(taggedAssets);
     const available = [...new Set(taggedAssets.map((a) => a.category))];
     const missing = allCategories.filter((c) => !available.includes(c));
     const rejectionReasons = Object.entries(selectionRejections).filter(([, count]) => count > 0).map(([reason, count]) => ({ reason, count }));
@@ -2480,18 +2745,28 @@ var PersonalizeSDK = class _PersonalizeSDK {
       rejectionReasons,
       scanIndexCount: scanIndex.length
     };
+    try {
+      const { scanIndexSaved } = await this.cacheService.saveProfile(
+        this.orgId,
+        taggedAssets,
+        Object.fromEntries(this.profileUrlCache),
+        this.config.cache.selectionTtlMs,
+        scanIndex
+      );
+      this.dbg.log("profile_saved", {
+        count: taggedAssets.length,
+        scanIndexCount: scanIndexSaved ? scanIndex.length : 0
+      });
+    } catch (e) {
+      const err = normalizeError(e);
+      console.warn("[personalize-sdk] Failed to persist profile to IndexedDB:", e);
+      this.dbg.log("profile_save_failed", { error: err.message });
+    }
+    void this.uploadProfilesInBackground(taggedAssets);
     this.analytics.selectionCompleted(fileCount, assets.length, available);
     this.bus.emit("upload:completed", { fileCount, validCount: assets.length });
     this.bus.emit("selection:completed", this.selectionSummary);
     this.dbg.setSelectionSummary(this.selectionSummary, null);
-    void this.cacheService.saveProfile(
-      this.orgId,
-      taggedAssets,
-      Object.fromEntries(this.profileUrlCache),
-      this.config.cache.selectionTtlMs,
-      scanIndex
-    ).catch(() => {
-    });
     return this.selectionSummary;
   }
   // ── Profile restore ─────────────────────────────────────────────────────────
@@ -2547,7 +2822,10 @@ var PersonalizeSDK = class _PersonalizeSDK {
       this.bus.emit("selection:completed", this.selectionSummary);
       this.dbg.log("profile_restored", { categories: available });
       return this.selectionSummary;
-    } catch {
+    } catch (e) {
+      const err = normalizeError(e);
+      console.warn("[personalize-sdk] Failed to restore profile from IndexedDB:", e);
+      this.dbg.log("profile_restore_failed", { error: err.message });
       return null;
     }
   }
@@ -2765,7 +3043,12 @@ var PersonalizeSDK = class _PersonalizeSDK {
           const url = await this.api.uploadUserImage(asset.blob, asset.hash);
           this.profileUrlCache.set(asset.hash, url);
           this.dbg.log("profile_upload_ok", { hash: asset.hash });
-          void this.cacheService.updateProfileUrls(this.orgId, { [asset.hash]: url }).catch(() => {
+          void this.cacheService.updateProfileUrls(this.orgId, { [asset.hash]: url }).catch((err) => {
+            console.warn("[personalize-sdk] Failed to persist uploaded profile URL:", err);
+            this.dbg.log("profile_urls_update_failed", {
+              hash: asset.hash,
+              error: normalizeError(err).message
+            });
           });
         } catch (e) {
           this.dbg.log("profile_upload_failed", { hash: asset.hash, error: normalizeError(e).message });
@@ -2968,7 +3251,8 @@ var PersonalizeSDK = class _PersonalizeSDK {
     this.dbg.setSelectionSummary(null, null);
     this.dbg.setEligibility(null);
     this.dbg.setPersonalizationState("idle");
-    void this.cacheService.clearProfile(this.orgId).catch(() => {
+    void this.cacheService.clearProfile(this.orgId).catch((err) => {
+      console.warn("[personalize-sdk] Failed to clear cached profile:", err);
     });
   }
 };

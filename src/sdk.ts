@@ -164,9 +164,6 @@ export class PersonalizeSDK {
     this.selectedAssets = taggedAssets;
     this.scanIndex = scanIndex;
 
-    // Pre-upload profiles to GCS in background — no await, won't block the caller
-    void this.uploadProfilesInBackground(taggedAssets);
-
     const available = [...new Set(taggedAssets.map((a) => a.category))];
     const missing = allCategories.filter((c) => !available.includes(c));
 
@@ -185,19 +182,34 @@ export class PersonalizeSDK {
       scanIndexCount: scanIndex.length,
     };
 
+    // Persist profile BEFORE resolving ingestImages(), emitting selection:completed,
+    // or launching background GCS uploads so immediate page navigation never aborts
+    // the IndexedDB write and updateProfileUrls() always finds the saved record.
+    try {
+      const { scanIndexSaved } = await this.cacheService.saveProfile(
+        this.orgId,
+        taggedAssets,
+        Object.fromEntries(this.profileUrlCache),
+        this.config.cache.selectionTtlMs,
+        scanIndex,
+      );
+      this.dbg.log("profile_saved", {
+        count: taggedAssets.length,
+        scanIndexCount: scanIndexSaved ? scanIndex.length : 0,
+      });
+    } catch (e) {
+      const err = normalizeError(e);
+      console.warn("[personalize-sdk] Failed to persist profile to IndexedDB:", e);
+      this.dbg.log("profile_save_failed", { error: err.message });
+    }
+
+    // Pre-upload profiles to GCS in background — no await, won't block the caller
+    void this.uploadProfilesInBackground(taggedAssets);
+
     this.analytics.selectionCompleted(fileCount, assets.length, available);
     this.bus.emit("upload:completed", { fileCount, validCount: assets.length });
     this.bus.emit("selection:completed", this.selectionSummary);
     this.dbg.setSelectionSummary(this.selectionSummary, null);
-
-    // Persist profile so returning users skip the AI pipeline entirely.
-    void this.cacheService.saveProfile(
-      this.orgId,
-      taggedAssets,
-      Object.fromEntries(this.profileUrlCache),
-      this.config.cache.selectionTtlMs,
-      scanIndex,
-    ).catch(() => { /* ignore cache errors */ });
 
     return this.selectionSummary;
   }
@@ -257,7 +269,10 @@ export class PersonalizeSDK {
       this.dbg.log("profile_restored", { categories: available });
 
       return this.selectionSummary;
-    } catch {
+    } catch (e) {
+      const err = normalizeError(e);
+      console.warn("[personalize-sdk] Failed to restore profile from IndexedDB:", e);
+      this.dbg.log("profile_restore_failed", { error: err.message });
       return null; // cache unavailable — caller should show upload UI
     }
   }
@@ -678,7 +693,13 @@ export class PersonalizeSDK {
           this.dbg.log("profile_upload_ok", { hash: asset.hash });
           // Patch the new GCS URL into the persisted profile record
           void this.cacheService.updateProfileUrls(this.orgId, { [asset.hash]: url })
-            .catch(() => { /* ignore */ });
+            .catch((err) => {
+              console.warn("[personalize-sdk] Failed to persist uploaded profile URL:", err);
+              this.dbg.log("profile_urls_update_failed", {
+                hash: asset.hash,
+                error: normalizeError(err).message,
+              });
+            });
         } catch (e) {
           this.dbg.log("profile_upload_failed", { hash: asset.hash, error: normalizeError(e).message });
           // Silently ignored — personalize() will fall back to raw blob
@@ -939,7 +960,9 @@ export class PersonalizeSDK {
     this.dbg.setEligibility(null);
     this.dbg.setPersonalizationState("idle");
     // Clear persisted profile so next page load shows upload UI
-    void this.cacheService.clearProfile(this.orgId).catch(() => {});
+    void this.cacheService.clearProfile(this.orgId).catch((err) => {
+      console.warn("[personalize-sdk] Failed to clear cached profile:", err);
+    });
   }
 }
 

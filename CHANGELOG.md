@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.3] — 2026-12-03
+
+### Fixed
+- **Safari / iOS IndexedDB profile persistence (`restoreProfile()`):**
+  - Serialize `SelectedImageAsset.blob` and `ScanIndexEntry.blob` as `ArrayBuffer` bytes (with MIME type + filename metadata) before writing to IndexedDB, and reconstruct `Blob`/`File` on read — fixes Safari/iOS WebKit failing silently when storing `Blob`/`File` objects directly in IndexedDB. Fully backwards-compatible with existing `v0.3.2` native-`Blob` records.
+  - `await cacheService.saveProfile()` before `ingestImages()` resolves, emits `selection:completed`, or starts background GCS uploads, and resolve IndexedDB write helpers on `tx.oncomplete` (instead of `req.onsuccess`) so immediate page navigation cannot abort an uncommitted write.
+  - Automatically retry saving the selected profile assets without `scanIndex` if a large multi-photo batch hits IndexedDB storage quota.
+  - Make `updateProfileUrls()` an atomic single-transaction read-modify-write so parallel background uploads cannot clobber each other.
+  - Log IndexedDB save, restore, URL-update, and clear errors via `console.warn` and `dbg.log` instead of silently swallowing them.
+
+---
+
 ## [0.3.2] — 2026-08-24
 
 ### Added
