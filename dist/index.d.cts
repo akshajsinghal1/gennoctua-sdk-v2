@@ -231,6 +231,8 @@ type ProductConfig = {
 type CacheConfig = {
     resultTtlMs?: number;
     selectionTtlMs?: number;
+    maxResultCount?: number;
+    maxResultBytes?: number;
     restoreActiveJobs?: boolean;
     activeJobMaxAgeMs?: number;
 };

@@ -322,8 +322,10 @@ export type ProductConfig = {
 // ─── Cache Config ─────────────────────────────────────────────────────────────
 
 export type CacheConfig = {
-  resultTtlMs?: number;       // default: 7 days
-  selectionTtlMs?: number;    // default: 24 hours
+  resultTtlMs?: number;       // default: 30 days (image bytes cached in IndexedDB)
+  selectionTtlMs?: number;    // default: 30 days (selected photos stored as ArrayBuffer)
+  maxResultCount?: number;    // default: 200 (true LRU eviction)
+  maxResultBytes?: number;    // default: 75 MB (LRU + QuotaExceededError fallback)
   restoreActiveJobs?: boolean; // default: true — resume polling after refresh
   activeJobMaxAgeMs?: number;  // default: 5 min — don't restore jobs older than this
 };

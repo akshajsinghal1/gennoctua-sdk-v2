@@ -6,8 +6,10 @@ var DEFAULT_MAX_IMAGES = 80;
 var DEFAULT_POLL_INTERVAL_MS = 1500;
 var DEFAULT_POLL_MAX_ATTEMPTS = 120;
 var DEFAULT_SLOW_THRESHOLD_MS = 15e3;
-var DEFAULT_RESULT_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
-var DEFAULT_SELECTION_TTL_MS = 24 * 60 * 60 * 1e3;
+var DEFAULT_RESULT_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+var DEFAULT_SELECTION_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+var DEFAULT_MAX_RESULT_COUNT = 200;
+var DEFAULT_MAX_RESULT_BYTES = 75 * 1024 * 1024;
 var DEFAULT_ACTIVE_JOB_MAX_AGE_MS = 5 * 60 * 1e3;
 function resolveConfig(config) {
   validateConfig(config);
@@ -22,6 +24,8 @@ function resolveConfig(config) {
     cache: {
       resultTtlMs: config.cache?.resultTtlMs ?? DEFAULT_RESULT_TTL_MS,
       selectionTtlMs: config.cache?.selectionTtlMs ?? DEFAULT_SELECTION_TTL_MS,
+      maxResultCount: config.cache?.maxResultCount ?? DEFAULT_MAX_RESULT_COUNT,
+      maxResultBytes: config.cache?.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES,
       restoreActiveJobs: config.cache?.restoreActiveJobs ?? true,
       activeJobMaxAgeMs: config.cache?.activeJobMaxAgeMs ?? DEFAULT_ACTIVE_JOB_MAX_AGE_MS
     },
@@ -110,7 +114,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.4"
+      "X-SDK-Version": "0.3.5"
     };
   }
   getProxyUrl() {
@@ -156,6 +160,15 @@ var STORE = {
   active_jobs: "active_jobs",
   sdk_metadata: "sdk_metadata"
 };
+var DEFAULT_MAX_RESULT_COUNT2 = 200;
+var DEFAULT_MAX_RESULT_BYTES2 = 75 * 1024 * 1024;
+var REMOTE_URL_MAX_AGE_MS = 23 * 60 * 60 * 1e3;
+function isQuotaError(err) {
+  if (!err) return false;
+  const name = typeof err === "object" && "name" in err ? String(err.name ?? "") : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  return name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || /quota/i.test(msg);
+}
 function formatIdbError(err) {
   if (err instanceof Error) {
     return err.name && err.name !== "Error" ? `${err.name}: ${err.message}` : err.message;
@@ -285,11 +298,31 @@ function deserializeScanIndex(rawEntries) {
   return out;
 }
 var CacheService = class {
-  constructor() {
+  constructor(options) {
     this.db = null;
     this.dbPromise = null;
     this.memoryFallback = /* @__PURE__ */ new Map();
     this.useMemoryOnly = false;
+    this.activeResultUrls = /* @__PURE__ */ new Map();
+    this.inflightResultFetches = /* @__PURE__ */ new Map();
+    this.maxResultCount = Math.max(1, options?.maxResultCount ?? DEFAULT_MAX_RESULT_COUNT2);
+    this.maxResultBytes = Math.max(1024 * 1024, options?.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES2);
+  }
+  revokeResultUrl(key) {
+    const existing = this.activeResultUrls.get(key);
+    if (!existing) return;
+    this.activeResultUrls.delete(key);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(existing);
+      } catch {
+      }
+    }
+  }
+  revokeAllResultUrls() {
+    for (const key of [...this.activeResultUrls.keys()]) {
+      this.revokeResultUrl(key);
+    }
   }
   // ── Open ────────────────────────────────────────────────────────────────────
   open() {
@@ -470,26 +503,213 @@ var CacheService = class {
       ttlMs
     });
   }
-  // ── Personalized results ────────────────────────────────────────────────────
+  // ── Personalized results (Safari-safe ArrayBuffer bytes + true LRU + Quota retry) ──
   resultKey(orgId, userImageHash, productImageHash, productType) {
     return `${orgId}:${userImageHash}:${productImageHash}:${productType}`;
+  }
+  async listResultMeta() {
+    if (this.useMemoryOnly) {
+      const out = [];
+      const prefix = `${STORE.personalized_results}:`;
+      for (const [k, v] of this.memoryFallback.entries()) {
+        if (!k.startsWith(prefix)) continue;
+        const r = v;
+        out.push({
+          key: r.key,
+          size: Number(r.size) || (r.bytes ? toBlobPart(r.bytes)?.byteLength ?? 0 : 0),
+          cachedAt: Number(r.cachedAt) || 0,
+          lastUsedAt: Number(r.lastUsedAt ?? r.cachedAt) || 0,
+          ttlMs: Number(r.ttlMs) || 0
+        });
+      }
+      return out;
+    }
+    const db = await this.open();
+    if (!db) return [];
+    return new Promise((resolve, reject) => {
+      const list = [];
+      try {
+        const tx = db.transaction(STORE.personalized_results, "readonly");
+        const req = tx.objectStore(STORE.personalized_results).openCursor();
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (!cur) return;
+          const r = cur.value;
+          if (r) {
+            list.push({
+              key: r.key,
+              size: Number(r.size) || (r.bytes ? toBlobPart(r.bytes)?.byteLength ?? 0 : 0),
+              cachedAt: Number(r.cachedAt) || 0,
+              lastUsedAt: Number(r.lastUsedAt ?? r.cachedAt) || 0,
+              ttlMs: Number(r.ttlMs) || 0
+            });
+          }
+          cur.continue();
+        };
+        tx.oncomplete = () => resolve(list);
+        tx.onerror = () => reject(tx.error ?? req.error);
+        tx.onabort = () => reject(tx.error ?? req.error);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+  planResultEvictions(meta, newKey, newSize, now, extraEvictCount) {
+    const evict = /* @__PURE__ */ new Set();
+    const kept = [];
+    for (const m of meta) {
+      if (m.key === newKey) continue;
+      if (m.ttlMs > 0 && now - m.cachedAt > m.ttlMs) {
+        evict.add(m.key);
+        continue;
+      }
+      kept.push(m);
+    }
+    kept.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const excessCount = kept.length - Math.max(0, this.maxResultCount - 1);
+    for (let i = 0; i < excessCount; i++) evict.add(kept[i].key);
+    const remaining = kept.filter((m) => !evict.has(m.key));
+    let totalBytes = remaining.reduce((sum, m) => sum + m.size, 0) + newSize;
+    let idx = 0;
+    while (totalBytes > this.maxResultBytes && idx < remaining.length) {
+      evict.add(remaining[idx].key);
+      totalBytes -= remaining[idx].size;
+      idx++;
+    }
+    let extra = extraEvictCount;
+    while (extra > 0 && idx < remaining.length) {
+      evict.add(remaining[idx].key);
+      idx++;
+      extra--;
+    }
+    return [...evict];
+  }
+  async putResultAtomic(record, keysToDelete) {
+    if (this.useMemoryOnly) {
+      for (const k of keysToDelete) {
+        this.memoryFallback.delete(`${STORE.personalized_results}:${k}`);
+        this.revokeResultUrl(k);
+      }
+      this.memoryFallback.set(`${STORE.personalized_results}:${record.key}`, record);
+      this.revokeResultUrl(record.key);
+      return;
+    }
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      try {
+        const tx = db.transaction(STORE.personalized_results, "readwrite");
+        const st = tx.objectStore(STORE.personalized_results);
+        for (const k of keysToDelete) {
+          st.delete(k);
+          this.revokeResultUrl(k);
+        }
+        const putReq = st.put(record);
+        putReq.onerror = () => fail(putReq.error);
+        tx.onerror = () => fail(tx.error ?? putReq.error);
+        tx.onabort = () => fail(tx.error ?? putReq.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          this.revokeResultUrl(record.key);
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
+    });
   }
   async getResult(key) {
     const record = await this.idbGet(STORE.personalized_results, key);
     if (!record) return null;
-    if (Date.now() - record.cachedAt > record.ttlMs) {
+    const now = Date.now();
+    if (now - record.cachedAt > record.ttlMs) {
+      this.revokeResultUrl(key);
       await this.idbDelete(STORE.personalized_results, key);
       return null;
     }
+    const part = record.bytes ? toBlobPart(record.bytes) : null;
+    if (part && part.byteLength > 0 && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      if (now - (record.lastUsedAt ?? record.cachedAt) > 6e4) {
+        void this.idbPut(STORE.personalized_results, { ...record, lastUsedAt: now }).catch(() => {
+        });
+      }
+      const existing = this.activeResultUrls.get(key);
+      if (existing) return existing;
+      const objUrl = URL.createObjectURL(new Blob([part], { type: record.contentType || "image/jpeg" }));
+      this.activeResultUrls.set(key, objUrl);
+      return objUrl;
+    }
+    if (!record.imageUrl || record.imageUrl.startsWith("blob:") || now - record.cachedAt > REMOTE_URL_MAX_AGE_MS) {
+      await this.idbDelete(STORE.personalized_results, key);
+      return null;
+    }
+    void this.cacheResultBytes(key, record.imageUrl, record.ttlMs);
     return record.imageUrl;
   }
-  async setResult(key, imageUrl, ttlMs) {
-    await this.idbPut(STORE.personalized_results, {
+  async setResult(key, imageUrl, ttlMs, bytes, contentType) {
+    const now = Date.now();
+    const part = bytes ? toBlobPart(bytes) : null;
+    const record = {
       key,
-      imageUrl,
-      cachedAt: Date.now(),
+      imageUrl: imageUrl.startsWith("blob:") ? "" : imageUrl,
+      ...part && part.byteLength > 0 ? {
+        bytes: part,
+        contentType: contentType || "image/jpeg",
+        size: part.byteLength
+      } : { size: 0 },
+      cachedAt: now,
+      lastUsedAt: now,
       ttlMs
-    });
+    };
+    const newSize = record.size ?? 0;
+    for (let attempt = 0; attempt <= 4; attempt++) {
+      try {
+        const meta = await this.listResultMeta();
+        const extra = attempt > 0 ? Math.max(1, Math.ceil(meta.length * 0.25 * attempt)) : 0;
+        const toDelete = this.planResultEvictions(meta, key, newSize, now, extra);
+        await this.putResultAtomic(record, toDelete);
+        return;
+      } catch (err) {
+        if (isQuotaError(err) && attempt < 4) continue;
+        throw cacheError(`IDB setResult failed: ${formatIdbError(err)}`);
+      }
+    }
+  }
+  /**
+   * Fetch a completed try-on result image and persist its raw ArrayBuffer bytes
+   * privately in IndexedDB so returning visits load instantaneously even after
+   * the 24-hour server output copy expires. Safe to fire-and-forget.
+   */
+  cacheResultBytes(key, imageUrl, ttlMs) {
+    if (!key || !imageUrl || imageUrl.startsWith("blob:") || typeof fetch !== "function") {
+      return Promise.resolve(false);
+    }
+    const existing = this.inflightResultFetches.get(key);
+    if (existing) return existing;
+    const task = (async () => {
+      try {
+        const res = await fetch(imageUrl, { mode: "cors" });
+        if (!res.ok) return false;
+        const contentType = res.headers.get("content-type") || "image/jpeg";
+        const buf = await res.arrayBuffer();
+        if (!buf || buf.byteLength === 0) return false;
+        await this.setResult(key, imageUrl, ttlMs, buf, contentType);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.inflightResultFetches.delete(key);
+      }
+    })();
+    this.inflightResultFetches.set(key, task);
+    return task;
   }
   // ── Active jobs (for restoration after page refresh) ────────────────────────
   activeJobKey(orgId, resultKey) {
@@ -632,12 +852,14 @@ var CacheService = class {
     await this.idbClearStore(STORE.selected_images);
   }
   async clearPersonalization() {
+    this.revokeAllResultUrls();
     await Promise.all([
       this.idbClearStore(STORE.personalized_results),
       this.idbClearStore(STORE.active_jobs)
     ]);
   }
   async clearAll() {
+    this.revokeAllResultUrls();
     await Promise.all(Object.values(STORE).map((s) => this.idbClearStore(s)));
   }
 };
@@ -1078,6 +1300,13 @@ var ProductContextService = class {
 };
 
 // src/personalization.ts
+function formatResultUrl(rawUrl) {
+  if (/[?&](?:X-Goog-Signature|X-Amz-Signature|Signature|token)=/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}t=${Date.now()}`;
+}
 var POSE_TAG_FROM_CATEGORY = {
   male_full_body: "1",
   female_full_body: "1",
@@ -1206,8 +1435,9 @@ var PersonalizationService = class {
           if (status === "COMPLETED" && resultUrl) {
             settled = true;
             clearTimeout(timeoutHandle);
-            const clean = `${resultUrl.split("?")[0]}?t=${Date.now()}`;
+            const clean = formatResultUrl(resultUrl);
             await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
+            void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
             await this.cache.clearActiveJob(activeJobKey);
             this.analytics.personalizationCompleted(jobId, productType, false);
             this.bus.emit("personalization:completed", { imageUrl: clean, cacheHit: false, jobId });
@@ -2653,7 +2883,10 @@ var PersonalizeSDK = class _PersonalizeSDK {
     this.bus = new EventBus();
     this.auth = new AuthService(config);
     this.api = new ApiClient(this.auth);
-    this.cacheService = new CacheService();
+    this.cacheService = new CacheService({
+      maxResultCount: config.cache.maxResultCount,
+      maxResultBytes: config.cache.maxResultBytes
+    });
     this.rateLimit = new RateLimitService(config.rateLimit);
     this.analytics = new AnalyticsService(config.analytics, orgId, sessionId);
     this.dbg = new DebugService(config.debug);

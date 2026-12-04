@@ -80,7 +80,10 @@ export class PersonalizeSDK {
     this.bus = new EventBus();
     this.auth = new AuthService(config);
     this.api = new ApiClient(this.auth);
-    this.cacheService = new CacheService();
+    this.cacheService = new CacheService({
+      maxResultCount: config.cache.maxResultCount,
+      maxResultBytes: config.cache.maxResultBytes,
+    });
     this.rateLimit = new RateLimitService(config.rateLimit);
     this.analytics = new AnalyticsService(config.analytics, orgId, sessionId);
     this.dbg = new DebugService(config.debug);

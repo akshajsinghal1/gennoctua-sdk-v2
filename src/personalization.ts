@@ -4,7 +4,21 @@ import type { ResolvedConfig } from "./config.js";
 import type { AnalyticsService } from "./analytics.js";
 import type { EventBus } from "./event-bus.js";
 import { jobFailedError, jobTimeoutError, normalizeError } from "./errors.js";
-import type { HpCategory, PersonalizationResult, UserImageCategory } from "./types.js";
+import type { HpCategory, PersonalizationResult, ProductType, UserImageCategory } from "./types.js";
+
+
+/**
+ * Preserve signed/tokenised result URLs verbatim (e.g. GCS V4 signed URLs whose
+ * signature covers the query string); for plain URLs, append a cache-buster
+ * without stripping any existing query parameters.
+ */
+function formatResultUrl(rawUrl: string): string {
+  if (/[?&](?:X-Goog-Signature|X-Amz-Signature|Signature|token)=/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  return `${rawUrl}${sep}t=${Date.now()}`;
+}
 
 
 // ─── Pose tag derived from user image category ────────────────────────────────
@@ -218,8 +232,11 @@ export class PersonalizationService {
           if (status === "COMPLETED" && resultUrl) {
             settled = true;
             clearTimeout(timeoutHandle);
-            const clean = `${resultUrl.split("?")[0]}?t=${Date.now()}`;
+            const clean = formatResultUrl(resultUrl);
             await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
+            // Persist output image bytes in IndexedDB (Safari-safe ArrayBuffer + LRU)
+            // so returning visits still hit cache after the 24h server output expires.
+            void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
             await this.cache.clearActiveJob(activeJobKey);
             this.analytics.personalizationCompleted(jobId!, productType, false);
             this.bus.emit("personalization:completed", { imageUrl: clean, cacheHit: false, jobId: jobId! });

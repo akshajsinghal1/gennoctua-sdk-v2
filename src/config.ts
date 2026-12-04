@@ -5,8 +5,10 @@ const DEFAULT_MAX_IMAGES = 80;
 const DEFAULT_POLL_INTERVAL_MS = 1500;
 const DEFAULT_POLL_MAX_ATTEMPTS = 120;
 const DEFAULT_SLOW_THRESHOLD_MS = 15_000;  // 15s
-const DEFAULT_RESULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;    // 7 days
-const DEFAULT_SELECTION_TTL_MS = 24 * 60 * 60 * 1000;      // 24 hours
+const DEFAULT_RESULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;    // 30 days
+const DEFAULT_SELECTION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEFAULT_MAX_RESULT_COUNT = 200;
+const DEFAULT_MAX_RESULT_BYTES = 75 * 1024 * 1024;         // 75 MB
 const DEFAULT_ACTIVE_JOB_MAX_AGE_MS = 5 * 60 * 1000;       // 5 minutes
 
 export type ResolvedConfig = Required<
@@ -18,6 +20,8 @@ export type ResolvedConfig = Required<
   cache: {
     resultTtlMs: number;
     selectionTtlMs: number;
+    maxResultCount: number;
+    maxResultBytes: number;
     restoreActiveJobs: boolean;
     activeJobMaxAgeMs: number;
   };
@@ -39,6 +43,8 @@ export function resolveConfig(config: SDKConfig): ResolvedConfig {
     cache: {
       resultTtlMs: config.cache?.resultTtlMs ?? DEFAULT_RESULT_TTL_MS,
       selectionTtlMs: config.cache?.selectionTtlMs ?? DEFAULT_SELECTION_TTL_MS,
+      maxResultCount: config.cache?.maxResultCount ?? DEFAULT_MAX_RESULT_COUNT,
+      maxResultBytes: config.cache?.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES,
       restoreActiveJobs: config.cache?.restoreActiveJobs ?? true,
       activeJobMaxAgeMs: config.cache?.activeJobMaxAgeMs ?? DEFAULT_ACTIVE_JOB_MAX_AGE_MS,
     },

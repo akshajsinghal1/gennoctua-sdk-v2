@@ -27,12 +27,41 @@ type StoredScanIndexEntry = Omit<ScanIndexEntry, "blob"> & {
   blob: SerializedBlob | File | Blob;
 };
 
+const DEFAULT_MAX_RESULT_COUNT = 200;
+const DEFAULT_MAX_RESULT_BYTES = 75 * 1024 * 1024;
+const REMOTE_URL_MAX_AGE_MS = 23 * 60 * 60 * 1000;
+
+export type CacheServiceOptions = {
+  maxResultCount?: number;
+  maxResultBytes?: number;
+};
+
 type PersonalizedResultRecord = {
   key: string;
   imageUrl: string;
+  /** Safari-safe image bytes persisted privately on-device for 30-day offline/post-24h playback. */
+  bytes?: ArrayBuffer;
+  contentType?: string;
+  size?: number;
   cachedAt: number;
+  lastUsedAt?: number;
   ttlMs: number;
 };
+
+type ResultMeta = {
+  key: string;
+  size: number;
+  cachedAt: number;
+  lastUsedAt: number;
+  ttlMs: number;
+};
+
+function isQuotaError(err: unknown): boolean {
+  if (!err) return false;
+  const name = typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name ?? "") : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  return name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || /quota/i.test(msg);
+}
 
 type ActiveJobRecord = {
   key: string;
@@ -227,6 +256,34 @@ export class CacheService {
   private dbPromise: Promise<IDBDatabase> | null = null;
   private memoryFallback: Map<string, unknown> = new Map();
   private useMemoryOnly = false;
+  private maxResultCount: number;
+  private maxResultBytes: number;
+  private activeResultUrls: Map<string, string> = new Map();
+  private inflightResultFetches: Map<string, Promise<boolean>> = new Map();
+
+  constructor(options?: CacheServiceOptions) {
+    this.maxResultCount = Math.max(1, options?.maxResultCount ?? DEFAULT_MAX_RESULT_COUNT);
+    this.maxResultBytes = Math.max(1024 * 1024, options?.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES);
+  }
+
+  private revokeResultUrl(key: string): void {
+    const existing = this.activeResultUrls.get(key);
+    if (!existing) return;
+    this.activeResultUrls.delete(key);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(existing);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private revokeAllResultUrls(): void {
+    for (const key of [...this.activeResultUrls.keys()]) {
+      this.revokeResultUrl(key);
+    }
+  }
 
   // ── Open ────────────────────────────────────────────────────────────────────
 
@@ -432,29 +489,248 @@ export class CacheService {
     });
   }
 
-  // ── Personalized results ────────────────────────────────────────────────────
+  // ── Personalized results (Safari-safe ArrayBuffer bytes + true LRU + Quota retry) ──
 
   resultKey(orgId: string, userImageHash: string, productImageHash: string, productType: string): string {
     return `${orgId}:${userImageHash}:${productImageHash}:${productType}`;
   }
 
+  private async listResultMeta(): Promise<ResultMeta[]> {
+    if (this.useMemoryOnly) {
+      const out: ResultMeta[] = [];
+      const prefix = `${STORE.personalized_results}:`;
+      for (const [k, v] of this.memoryFallback.entries()) {
+        if (!k.startsWith(prefix)) continue;
+        const r = v as PersonalizedResultRecord;
+        out.push({
+          key: r.key,
+          size: Number(r.size) || (r.bytes ? toBlobPart(r.bytes)?.byteLength ?? 0 : 0),
+          cachedAt: Number(r.cachedAt) || 0,
+          lastUsedAt: Number(r.lastUsedAt ?? r.cachedAt) || 0,
+          ttlMs: Number(r.ttlMs) || 0,
+        });
+      }
+      return out;
+    }
+    const db = await this.open();
+    if (!db) return [];
+    return new Promise((resolve, reject) => {
+      const list: ResultMeta[] = [];
+      try {
+        const tx = db.transaction(STORE.personalized_results, "readonly");
+        const req = tx.objectStore(STORE.personalized_results).openCursor();
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (!cur) return;
+          const r = cur.value as PersonalizedResultRecord | undefined;
+          if (r) {
+            list.push({
+              key: r.key,
+              size: Number(r.size) || (r.bytes ? toBlobPart(r.bytes)?.byteLength ?? 0 : 0),
+              cachedAt: Number(r.cachedAt) || 0,
+              lastUsedAt: Number(r.lastUsedAt ?? r.cachedAt) || 0,
+              ttlMs: Number(r.ttlMs) || 0,
+            });
+          }
+          cur.continue();
+        };
+        tx.oncomplete = () => resolve(list);
+        tx.onerror = () => reject(tx.error ?? req.error);
+        tx.onabort = () => reject(tx.error ?? req.error);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  private planResultEvictions(
+    meta: ResultMeta[],
+    newKey: string,
+    newSize: number,
+    now: number,
+    extraEvictCount: number,
+  ): string[] {
+    const evict = new Set<string>();
+    const kept: ResultMeta[] = [];
+    for (const m of meta) {
+      if (m.key === newKey) continue;
+      if (m.ttlMs > 0 && now - m.cachedAt > m.ttlMs) {
+        evict.add(m.key);
+        continue;
+      }
+      kept.push(m);
+    }
+    kept.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+
+    // 1. Enforce max item count (default 200).
+    const excessCount = kept.length - Math.max(0, this.maxResultCount - 1);
+    for (let i = 0; i < excessCount; i++) evict.add(kept[i].key);
+
+    // 2. Enforce total byte budget (default 75 MB).
+    const remaining = kept.filter((m) => !evict.has(m.key));
+    let totalBytes = remaining.reduce((sum, m) => sum + m.size, 0) + newSize;
+    let idx = 0;
+    while (totalBytes > this.maxResultBytes && idx < remaining.length) {
+      evict.add(remaining[idx].key);
+      totalBytes -= remaining[idx].size;
+      idx++;
+    }
+
+    // 3. Extra pressure eviction on QuotaExceededError retries.
+    let extra = extraEvictCount;
+    while (extra > 0 && idx < remaining.length) {
+      evict.add(remaining[idx].key);
+      idx++;
+      extra--;
+    }
+
+    return [...evict];
+  }
+
+  private async putResultAtomic(record: PersonalizedResultRecord, keysToDelete: string[]): Promise<void> {
+    if (this.useMemoryOnly) {
+      for (const k of keysToDelete) {
+        this.memoryFallback.delete(`${STORE.personalized_results}:${k}`);
+        this.revokeResultUrl(k);
+      }
+      this.memoryFallback.set(`${STORE.personalized_results}:${record.key}`, record);
+      this.revokeResultUrl(record.key);
+      return;
+    }
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      try {
+        const tx = db.transaction(STORE.personalized_results, "readwrite");
+        const st = tx.objectStore(STORE.personalized_results);
+        for (const k of keysToDelete) {
+          st.delete(k);
+          this.revokeResultUrl(k);
+        }
+        const putReq = st.put(record);
+        putReq.onerror = () => fail(putReq.error);
+        tx.onerror = () => fail(tx.error ?? putReq.error);
+        tx.onabort = () => fail(tx.error ?? putReq.error ?? new Error("Transaction aborted"));
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          this.revokeResultUrl(record.key);
+          resolve();
+        };
+      } catch (e) {
+        fail(e);
+      }
+    });
+  }
+
   async getResult(key: string): Promise<string | null> {
     const record = await this.idbGet<PersonalizedResultRecord>(STORE.personalized_results, key);
     if (!record) return null;
-    if (Date.now() - record.cachedAt > record.ttlMs) {
+    const now = Date.now();
+    if (now - record.cachedAt > record.ttlMs) {
+      this.revokeResultUrl(key);
       await this.idbDelete(STORE.personalized_results, key);
       return null;
     }
+
+    const part = record.bytes ? toBlobPart(record.bytes) : null;
+    if (part && part.byteLength > 0 && typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      // Touch lastUsedAt asynchronously (throttled to >60s) for true LRU ordering.
+      if (now - (record.lastUsedAt ?? record.cachedAt) > 60_000) {
+        void this.idbPut(STORE.personalized_results, { ...record, lastUsedAt: now }).catch(() => {});
+      }
+      const existing = this.activeResultUrls.get(key);
+      if (existing) return existing;
+      const objUrl = URL.createObjectURL(new Blob([part], { type: record.contentType || "image/jpeg" }));
+      this.activeResultUrls.set(key, objUrl);
+      return objUrl;
+    }
+
+    // URL-only fallback (before bytes finish saving or when CORS wasn't available):
+    // never hand back a stale remote URL after the 24h server TTL expires.
+    if (!record.imageUrl || record.imageUrl.startsWith("blob:") || now - record.cachedAt > REMOTE_URL_MAX_AGE_MS) {
+      await this.idbDelete(STORE.personalized_results, key);
+      return null;
+    }
+    void this.cacheResultBytes(key, record.imageUrl, record.ttlMs);
     return record.imageUrl;
   }
 
-  async setResult(key: string, imageUrl: string, ttlMs: number): Promise<void> {
-    await this.idbPut(STORE.personalized_results, {
+  async setResult(
+    key: string,
+    imageUrl: string,
+    ttlMs: number,
+    bytes?: ArrayBuffer,
+    contentType?: string,
+  ): Promise<void> {
+    const now = Date.now();
+    const part = bytes ? toBlobPart(bytes) : null;
+    const record: PersonalizedResultRecord = {
       key,
-      imageUrl,
-      cachedAt: Date.now(),
+      imageUrl: imageUrl.startsWith("blob:") ? "" : imageUrl,
+      ...(part && part.byteLength > 0
+        ? {
+            bytes: part,
+            contentType: contentType || "image/jpeg",
+            size: part.byteLength,
+          }
+        : { size: 0 }),
+      cachedAt: now,
+      lastUsedAt: now,
       ttlMs,
-    });
+    };
+
+    const newSize = record.size ?? 0;
+    for (let attempt = 0; attempt <= 4; attempt++) {
+      try {
+        const meta = await this.listResultMeta();
+        const extra = attempt > 0 ? Math.max(1, Math.ceil(meta.length * 0.25 * attempt)) : 0;
+        const toDelete = this.planResultEvictions(meta, key, newSize, now, extra);
+        await this.putResultAtomic(record, toDelete);
+        return;
+      } catch (err) {
+        if (isQuotaError(err) && attempt < 4) continue;
+        throw cacheError(`IDB setResult failed: ${formatIdbError(err)}`);
+      }
+    }
+  }
+
+  /**
+   * Fetch a completed try-on result image and persist its raw ArrayBuffer bytes
+   * privately in IndexedDB so returning visits load instantaneously even after
+   * the 24-hour server output copy expires. Safe to fire-and-forget.
+   */
+  cacheResultBytes(key: string, imageUrl: string, ttlMs: number): Promise<boolean> {
+    if (!key || !imageUrl || imageUrl.startsWith("blob:") || typeof fetch !== "function") {
+      return Promise.resolve(false);
+    }
+    const existing = this.inflightResultFetches.get(key);
+    if (existing) return existing;
+
+    const task = (async (): Promise<boolean> => {
+      try {
+        const res = await fetch(imageUrl, { mode: "cors" });
+        if (!res.ok) return false;
+        const contentType = res.headers.get("content-type") || "image/jpeg";
+        const buf = await res.arrayBuffer();
+        if (!buf || buf.byteLength === 0) return false;
+        await this.setResult(key, imageUrl, ttlMs, buf, contentType);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.inflightResultFetches.delete(key);
+      }
+    })();
+
+    this.inflightResultFetches.set(key, task);
+    return task;
   }
 
   // ── Active jobs (for restoration after page refresh) ────────────────────────
@@ -631,6 +907,7 @@ export class CacheService {
   }
 
   async clearPersonalization(): Promise<void> {
+    this.revokeAllResultUrls();
     await Promise.all([
       this.idbClearStore(STORE.personalized_results),
       this.idbClearStore(STORE.active_jobs),
@@ -638,6 +915,7 @@ export class CacheService {
   }
 
   async clearAll(): Promise<void> {
+    this.revokeAllResultUrls();
     await Promise.all(Object.values(STORE).map((s) => this.idbClearStore(s)));
   }
 }
