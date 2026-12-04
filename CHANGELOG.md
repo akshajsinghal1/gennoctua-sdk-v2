@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4] — 2026-12-04
+
+### Changed (Privacy & Zero-Retention Compliance)
+- Removed background pre-uploading of shopper profile photos to `/api/uploads/user-image` on ingest and profile restore. Shopper photos now stay strictly in local IndexedDB on the shopper's device and are sent directly with `/api/tryon/submit`, eliminating unreferenced public GCS uploads.
+
+---
+
 ## [0.3.3] — 2026-12-03
 
 ### Fixed

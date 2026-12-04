@@ -570,13 +570,6 @@ declare class PersonalizeSDK {
         getState: () => DebugState;
     };
     /**
-     * Upload each unique selected asset to GCS in the background.
-     * When a product submission fires later, profileUrlCache will already have
-     * the URL — so we send user_image_url instead of re-uploading the blob.
-     * Silent on failure: personalize() falls back to raw blob upload.
-     */
-    private uploadProfilesInBackground;
-    /**
      * Optionally refine the local-AI selection using the Gennoctua LLM picker.
      * Compresses top-5 candidates per category to 512px, sends to /api/profile/select,
      * and swaps out any asset where the LLM found a better pick.

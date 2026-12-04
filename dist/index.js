@@ -110,7 +110,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.3"
+      "X-SDK-Version": "0.3.4"
     };
   }
   getProxyUrl() {
@@ -2762,7 +2762,6 @@ var PersonalizeSDK = class _PersonalizeSDK {
       console.warn("[personalize-sdk] Failed to persist profile to IndexedDB:", e);
       this.dbg.log("profile_save_failed", { error: err.message });
     }
-    void this.uploadProfilesInBackground(taggedAssets);
     this.analytics.selectionCompleted(fileCount, assets.length, available);
     this.bus.emit("upload:completed", { fileCount, validCount: assets.length });
     this.bus.emit("selection:completed", this.selectionSummary);
@@ -2784,15 +2783,6 @@ var PersonalizeSDK = class _PersonalizeSDK {
       if (!cached || cached.assets.length === 0) return null;
       this.selectedAssets = cached.assets;
       this.scanIndex = cached.scanIndex ?? [];
-      for (const [hash, url] of Object.entries(cached.profileUrls)) {
-        this.profileUrlCache.set(hash, url);
-      }
-      const missingUploads = cached.assets.filter(
-        (a) => !this.profileUrlCache.has(a.hash)
-      );
-      if (missingUploads.length > 0) {
-        void this.uploadProfilesInBackground(missingUploads);
-      }
       const allCategories = [
         "male_full_body",
         "female_full_body",
@@ -3026,36 +3016,7 @@ var PersonalizeSDK = class _PersonalizeSDK {
     this.bus.off(event, handler);
   }
   // ── Cancel + Reset ───────────────────────────────────────────────────────────
-  // ── Private: GCS profile pre-upload ────────────────────────────────────────
-  /**
-   * Upload each unique selected asset to GCS in the background.
-   * When a product submission fires later, profileUrlCache will already have
-   * the URL — so we send user_image_url instead of re-uploading the blob.
-   * Silent on failure: personalize() falls back to raw blob upload.
-   */
-  uploadProfilesInBackground(assets) {
-    const seen = /* @__PURE__ */ new Set();
-    for (const asset of assets) {
-      if (seen.has(asset.hash) || this.profileUrlCache.has(asset.hash)) continue;
-      seen.add(asset.hash);
-      void (async () => {
-        try {
-          const url = await this.api.uploadUserImage(asset.blob, asset.hash);
-          this.profileUrlCache.set(asset.hash, url);
-          this.dbg.log("profile_upload_ok", { hash: asset.hash });
-          void this.cacheService.updateProfileUrls(this.orgId, { [asset.hash]: url }).catch((err) => {
-            console.warn("[personalize-sdk] Failed to persist uploaded profile URL:", err);
-            this.dbg.log("profile_urls_update_failed", {
-              hash: asset.hash,
-              error: normalizeError(err).message
-            });
-          });
-        } catch (e) {
-          this.dbg.log("profile_upload_failed", { hash: asset.hash, error: normalizeError(e).message });
-        }
-      })();
-    }
-  }
+  // GCS profile pre-upload removed in v0.3.4 (zero-retention shopper input compliance).
   // ── Private: LLM profile refinement ────────────────────────────────────────
   /**
    * Optionally refine the local-AI selection using the Gennoctua LLM picker.

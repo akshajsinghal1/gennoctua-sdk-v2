@@ -203,8 +203,9 @@ export class PersonalizeSDK {
       this.dbg.log("profile_save_failed", { error: err.message });
     }
 
-    // Pre-upload profiles to GCS in background — no await, won't block the caller
-    void this.uploadProfilesInBackground(taggedAssets);
+    // Privacy & zero-retention (v0.3.4): do NOT pre-upload shopper photos to GCS in the background.
+    // personalize() sends the shopper's local photo blob directly inside /api/tryon/submit so zero
+    // shopper input photos are retained in GCS.
 
     this.analytics.selectionCompleted(fileCount, assets.length, available);
     this.bus.emit("upload:completed", { fileCount, validCount: assets.length });
@@ -232,19 +233,8 @@ export class PersonalizeSDK {
       this.selectedAssets = cached.assets;
       this.scanIndex = cached.scanIndex ?? [];
 
-      // Restore GCS URL cache so personalize() avoids re-uploading blobs
-      for (const [hash, url] of Object.entries(cached.profileUrls)) {
-        this.profileUrlCache.set(hash, url);
-      }
-
-      // Re-upload any assets that don't have a GCS URL yet
-      // (e.g. user left the page before background upload finished)
-      const missingUploads = cached.assets.filter(
-        (a) => !this.profileUrlCache.has(a.hash),
-      );
-      if (missingUploads.length > 0) {
-        void this.uploadProfilesInBackground(missingUploads);
-      }
+      // Privacy & zero-retention (v0.3.4): never pre-upload or reuse public GCS URLs for shopper input photos.
+      // Shopper photos remain strictly in local IndexedDB and are sent directly with /api/tryon/submit.
 
       const allCategories: UserImageCategory[] = [
         "male_full_body", "female_full_body", "kid_boy_full_body", "kid_girl_full_body",
@@ -673,40 +663,7 @@ export class PersonalizeSDK {
 
   // ── Cancel + Reset ───────────────────────────────────────────────────────────
 
-  // ── Private: GCS profile pre-upload ────────────────────────────────────────
-
-  /**
-   * Upload each unique selected asset to GCS in the background.
-   * When a product submission fires later, profileUrlCache will already have
-   * the URL — so we send user_image_url instead of re-uploading the blob.
-   * Silent on failure: personalize() falls back to raw blob upload.
-   */
-  private uploadProfilesInBackground(assets: SelectedImageAsset[]): void {
-    const seen = new Set<string>();
-    for (const asset of assets) {
-      if (seen.has(asset.hash) || this.profileUrlCache.has(asset.hash)) continue;
-      seen.add(asset.hash);
-      void (async () => {
-        try {
-          const url = await this.api.uploadUserImage(asset.blob, asset.hash);
-          this.profileUrlCache.set(asset.hash, url);
-          this.dbg.log("profile_upload_ok", { hash: asset.hash });
-          // Patch the new GCS URL into the persisted profile record
-          void this.cacheService.updateProfileUrls(this.orgId, { [asset.hash]: url })
-            .catch((err) => {
-              console.warn("[personalize-sdk] Failed to persist uploaded profile URL:", err);
-              this.dbg.log("profile_urls_update_failed", {
-                hash: asset.hash,
-                error: normalizeError(err).message,
-              });
-            });
-        } catch (e) {
-          this.dbg.log("profile_upload_failed", { hash: asset.hash, error: normalizeError(e).message });
-          // Silently ignored — personalize() will fall back to raw blob
-        }
-      })();
-    }
-  }
+  // GCS profile pre-upload removed in v0.3.4 (zero-retention shopper input compliance).
 
   // ── Private: LLM profile refinement ────────────────────────────────────────
 
