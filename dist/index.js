@@ -114,7 +114,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.5"
+      "X-SDK-Version": "0.3.6"
     };
   }
   getProxyUrl() {
@@ -1733,8 +1733,8 @@ function buildScanIndexFromCandidates(candidates) {
 }
 
 // src/room-classifier.ts
-var ONNX_RUNTIME_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js";
-var ONNX_WASM_PATH = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+var ONNX_RUNTIME_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/onnxruntime-web@1.18.0/dist/ort.min.js";
+var ONNX_WASM_PATH = "https://storage.googleapis.com/gennoctua/storefront-libs/onnxruntime-web@1.18.0/dist/";
 var DEFAULT_ROOM_MODEL_URL = "https://storage.googleapis.com/gennoctua/yolo11n.onnx";
 var FURNITURE_CLASS_MAP = {
   "chair": 56,
@@ -2001,11 +2001,11 @@ async function classifyRoom(file, modelUrl) {
 }
 
 // src/selection.ts
-var FACE_API_CDN = "https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js";
-var FACE_MODELS_CDN = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model/";
-var MEDIAPIPE_TASKS_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs";
-var MEDIAPIPE_TASKS_WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm";
-var POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+var FACE_API_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/face-api.js@0.22.2/dist/face-api.min.js";
+var FACE_MODELS_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/face-api-models@1.7.12/model/";
+var MEDIAPIPE_TASKS_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-tasks-vision@0.10.3/vision_bundle.mjs";
+var MEDIAPIPE_TASKS_WASM_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-tasks-vision@0.10.3/wasm";
+var POSE_MODEL_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-models/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 var MAX_IMAGES = 80;
 var POSE_FRONT_FACING_MIN_SCORE = 65;
 var KP_MIN_CONF = 0.16;
