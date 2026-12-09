@@ -27,11 +27,11 @@ import { classifyRoom, type RoomType } from "./room-classifier.js";
 
 // ─── CDN URLs ─────────────────────────────────────────────────────────────────
 
-const FACE_API_CDN = "https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js";
-const FACE_MODELS_CDN = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model/";
-const MEDIAPIPE_TASKS_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs";
-const MEDIAPIPE_TASKS_WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm";
-const POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+const FACE_API_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/face-api.js@0.22.2/dist/face-api.min.js";
+const FACE_MODELS_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/face-api-models@1.7.12/model/";
+const MEDIAPIPE_TASKS_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-tasks-vision@0.10.3/vision_bundle.mjs";
+const MEDIAPIPE_TASKS_WASM_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-tasks-vision@0.10.3/wasm";
+const POSE_MODEL_URL = "https://storage.googleapis.com/gennoctua/storefront-libs/mediapipe-models/pose_landmarker_full/float16/1/pose_landmarker_full.task";
 
 const MAX_IMAGES = 80;
 

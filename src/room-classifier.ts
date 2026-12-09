@@ -38,8 +38,8 @@
 
 // ─── CDN + model ──────────────────────────────────────────────────────────────
 
-const ONNX_RUNTIME_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js";
-const ONNX_WASM_PATH   = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+const ONNX_RUNTIME_CDN = "https://storage.googleapis.com/gennoctua/storefront-libs/onnxruntime-web@1.18.0/dist/ort.min.js";
+const ONNX_WASM_PATH   = "https://storage.googleapis.com/gennoctua/storefront-libs/onnxruntime-web@1.18.0/dist/";
 
 /** YOLOv11n ONNX hosted on Gennoctua GCS (~10 MB) */
 export const DEFAULT_ROOM_MODEL_URL =
