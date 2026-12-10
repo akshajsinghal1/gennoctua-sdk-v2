@@ -249,7 +249,7 @@ export class PersonalizationService {
             }
             if (kept) {
               clean = kept;
-              void this.api.post("/received", { result_id: resultId }).catch(() => {});
+              void this.api.post("/received", { result_id: resultId, job_id: jobId }).catch(() => {});
             } else {
               await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
               void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
