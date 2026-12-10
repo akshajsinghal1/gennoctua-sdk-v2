@@ -29,7 +29,7 @@ type StoredScanIndexEntry = Omit<ScanIndexEntry, "blob"> & {
 
 const DEFAULT_MAX_RESULT_COUNT = 200;
 const DEFAULT_MAX_RESULT_BYTES = 75 * 1024 * 1024;
-const REMOTE_URL_MAX_AGE_MS = 23 * 60 * 60 * 1000;
+const REMOTE_URL_MAX_AGE_MS = 2 * 60 * 1000;   // 10 Dec 2026: our copy is deleted within ~2 min of being made
 
 export type CacheServiceOptions = {
   maxResultCount?: number;

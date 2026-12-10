@@ -458,7 +458,7 @@ var STORE = {
 };
 var DEFAULT_MAX_RESULT_COUNT2 = 200;
 var DEFAULT_MAX_RESULT_BYTES2 = 75 * 1024 * 1024;
-var REMOTE_URL_MAX_AGE_MS = 23 * 60 * 60 * 1e3;
+var REMOTE_URL_MAX_AGE_MS = 2 * 60 * 1e3;
 function isQuotaError(err) {
   if (!err) return false;
   const name = typeof err === "object" && "name" in err ? String(err.name ?? "") : "";
