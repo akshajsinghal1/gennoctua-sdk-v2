@@ -129,6 +129,21 @@ var init_api_client = __esm({
         }
         return this.parseResponse(res, path);
       }
+      // ── Binary GET (signed in) ──────────────────────────────────────────────────
+      // 10 Dec 2026: a finished try-on image is fetched through the token server, saved on the device, and then the server deletes
+      // its copy. Resolves null on any failure (the caller falls back to the plain result link).
+      async getBytes(path) {
+        try {
+          const headers = await this.auth.getHeaders();
+          const res = await fetch(`${this.auth.getProxyUrl()}${path}`, { headers, cache: "no-store" });
+          if (!res.ok) return null;
+          const bytes = await res.arrayBuffer();
+          if (!bytes || bytes.byteLength === 0) return null;
+          return { bytes, contentType: res.headers.get("content-type") || "image/jpeg" };
+        } catch {
+          return null;
+        }
+      }
       // ── SSE stream ──────────────────────────────────────────────────────────────
       /**
        * Opens a Server-Sent Events stream and calls onEvent for each parsed data line.
@@ -391,7 +406,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.6"
+      "X-SDK-Version": "0.3.7"
     };
   }
   getProxyUrl() {
@@ -1719,9 +1734,26 @@ var PersonalizationService = class {
           if (status === "COMPLETED" && resultUrl) {
             settled = true;
             clearTimeout(timeoutHandle);
-            const clean = formatResultUrl(resultUrl);
-            await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
-            void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            let clean = formatResultUrl(resultUrl);
+            const resultId = (/\/results\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(resultUrl) || [])[1];
+            const got = resultId ? await this.api.getBytes(`/result/${resultId}`) : null;
+            let kept = "";
+            if (got) {
+              try {
+                await this.cache.setResult(cacheKey, "", this.config.cache.resultTtlMs, got.bytes, got.contentType);
+                kept = await this.cache.getResult(cacheKey) || "";
+              } catch {
+                kept = "";
+              }
+            }
+            if (kept) {
+              clean = kept;
+              void this.api.post("/received", { result_id: resultId }).catch(() => {
+              });
+            } else {
+              await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
+              void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            }
             await this.cache.clearActiveJob(activeJobKey);
             this.analytics.personalizationCompleted(jobId, productType, false);
             this.bus.emit("personalization:completed", { imageUrl: clean, cacheHit: false, jobId });

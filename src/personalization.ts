@@ -232,11 +232,28 @@ export class PersonalizationService {
           if (status === "COMPLETED" && resultUrl) {
             settled = true;
             clearTimeout(timeoutHandle);
-            const clean = formatResultUrl(resultUrl);
-            await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
-            // Persist output image bytes in IndexedDB (Safari-safe ArrayBuffer + LRU)
-            // so returning visits still hit cache after the 24h server output expires.
-            void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            let clean = formatResultUrl(resultUrl);
+            // 10 Dec 2026 data rule: Gennoctua keeps no copy of a shopper's try-on. Fetch it through the token server, save it
+            // on this device, show the device copy, then tell the server it may delete its copy. Any failure falls back to the
+            // plain link (the server deletes uncollected results within ~2 minutes anyway).
+            const resultId = (/\/results\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(resultUrl) || [])[1];
+            const got = resultId ? await this.api.getBytes(`/result/${resultId}`) : null;
+            let kept = "";
+            if (got) {
+              try {
+                await this.cache.setResult(cacheKey, "", this.config.cache.resultTtlMs, got.bytes, got.contentType);
+                kept = (await this.cache.getResult(cacheKey)) || "";
+              } catch {
+                kept = "";
+              }
+            }
+            if (kept) {
+              clean = kept;
+              void this.api.post("/received", { result_id: resultId }).catch(() => {});
+            } else {
+              await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
+              void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            }
             await this.cache.clearActiveJob(activeJobKey);
             this.analytics.personalizationCompleted(jobId!, productType, false);
             this.bus.emit("personalization:completed", { imageUrl: clean, cacheHit: false, jobId: jobId! });

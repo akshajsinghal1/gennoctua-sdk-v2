@@ -112,6 +112,22 @@ export class ApiClient {
     return this.parseResponse(res, path);
   }
 
+  // ── Binary GET (signed in) ──────────────────────────────────────────────────
+  // 10 Dec 2026: a finished try-on image is fetched through the token server, saved on the device, and then the server deletes
+  // its copy. Resolves null on any failure (the caller falls back to the plain result link).
+  async getBytes(path: string): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+    try {
+      const headers = await this.auth.getHeaders();
+      const res = await fetch(`${this.auth.getProxyUrl()}${path}`, { headers, cache: "no-store" });
+      if (!res.ok) return null;
+      const bytes = await res.arrayBuffer();
+      if (!bytes || bytes.byteLength === 0) return null;
+      return { bytes, contentType: res.headers.get("content-type") || "image/jpeg" };
+    } catch {
+      return null;
+    }
+  }
+
   // ── SSE stream ──────────────────────────────────────────────────────────────
 
   /**

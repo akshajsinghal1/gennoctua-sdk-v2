@@ -1,5 +1,5 @@
-import { ApiClient, normalizeError, cacheError, rateLimitedError, SDKError, jobFailedError, jobTimeoutError, configError } from './chunk-W5JRP2T6.js';
-export { SDKError } from './chunk-W5JRP2T6.js';
+import { ApiClient, normalizeError, cacheError, rateLimitedError, SDKError, jobFailedError, jobTimeoutError, configError } from './chunk-GAVYLTUK.js';
+export { SDKError } from './chunk-GAVYLTUK.js';
 
 // src/config.ts
 var DEFAULT_MAX_IMAGES = 80;
@@ -114,7 +114,7 @@ var AuthService = class {
     const token = await this.resolveToken();
     return {
       "Authorization": `Bearer ${token}`,
-      "X-SDK-Version": "0.3.6"
+      "X-SDK-Version": "0.3.7"
     };
   }
   getProxyUrl() {
@@ -1382,7 +1382,7 @@ var PersonalizationService = class {
         console.info(`[personalize-sdk] Restoring active job ${jobId}`);
       }
     }
-    const { ENDPOINTS } = await import('./api-client-5UVUS4AY.js');
+    const { ENDPOINTS } = await import('./api-client-RRZUQAZM.js');
     const isFurniture = category === "furniture";
     if (!jobId) {
       if (abortSignal?.aborted) {
@@ -1435,9 +1435,26 @@ var PersonalizationService = class {
           if (status === "COMPLETED" && resultUrl) {
             settled = true;
             clearTimeout(timeoutHandle);
-            const clean = formatResultUrl(resultUrl);
-            await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
-            void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            let clean = formatResultUrl(resultUrl);
+            const resultId = (/\/results\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(resultUrl) || [])[1];
+            const got = resultId ? await this.api.getBytes(`/result/${resultId}`) : null;
+            let kept = "";
+            if (got) {
+              try {
+                await this.cache.setResult(cacheKey, "", this.config.cache.resultTtlMs, got.bytes, got.contentType);
+                kept = await this.cache.getResult(cacheKey) || "";
+              } catch {
+                kept = "";
+              }
+            }
+            if (kept) {
+              clean = kept;
+              void this.api.post("/received", { result_id: resultId }).catch(() => {
+              });
+            } else {
+              await this.cache.setResult(cacheKey, clean, this.config.cache.resultTtlMs);
+              void this.cache.cacheResultBytes(cacheKey, clean, this.config.cache.resultTtlMs);
+            }
             await this.cache.clearActiveJob(activeJobKey);
             this.analytics.personalizationCompleted(jobId, productType, false);
             this.bus.emit("personalization:completed", { imageUrl: clean, cacheHit: false, jobId });
